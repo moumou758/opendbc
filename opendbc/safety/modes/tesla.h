@@ -128,6 +128,11 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
     if (safety_setup.tesla_mads_screen_button_fingers != 0U) {
       safety.mads_button_press = (msg->data[3] == safety_setup.tesla_mads_screen_button_fingers) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
     }
+
+    if (msg->addr == 0x311U) {
+      bool scroll_pressed = GET_BIT(msg, 21U); // scrollWheelPressed
+      mads_button_press = (scroll_pressed && brake_pressed) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+    }
   }
 
   // Vehicle speed (DI_speed)
