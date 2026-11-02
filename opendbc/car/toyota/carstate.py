@@ -86,7 +86,7 @@ class CarState(CarStateBase, CarStateExt):
 
     wheel_speeds = [cp.vl["WHEEL_SPEEDS"][f"WHEEL_SPEED_{whl}"] for whl in ("FL", "FR", "RL", "RR")]
     self.parse_wheel_speeds(ret, *wheel_speeds)
-    ret.vEgoCluster = ret.vEgo * 1.015  # minimum of all the cars
+    ret.vEgoCluster = ret.vEgo * 1.06  # UI speed correction based on observed Toyota speedometer offset
 
     # moving if any wheel turns, either way, like the safety
     ret.standstill = all(abs(speed) < 1e-3 for speed in wheel_speeds)
