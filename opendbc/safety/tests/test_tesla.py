@@ -18,6 +18,7 @@ from opendbc.sunnypilot.car.tesla.values import TeslaSafetyFlagsSP
 MSG_DAS_steeringControl = 0x488
 MSG_APS_eacMonitor = 0x27d
 MSG_DAS_Control = 0x2b9
+MSG_VCLEFT_switchStatus = 0x3C2
 def round_angle(apply_angle, can_offset=0):
   apply_angle_can = (apply_angle + 1638.35) / 0.1 + can_offset
   # 0.49999_ == 0.5
@@ -615,5 +616,160 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
       with self.subTest(actual=actual):
         self._rx(self._touch_points_msg(actual))
         self.assertEqual(-1, self.safety.get_mads_button_press())  # UNAVAILABLE
+
+class TestTeslaAutoSpeedLimitSafety(TestTeslaVehicleBusSafety, TestTeslaLongitudinalSafety):
+  """sunnypilot: openpilot longitudinal injects right scroll wheel ticks (VCLEFT_switchStatus mux 1) on the VEHICLE bus"""
+
+  LONGITUDINAL = True
+  SAFETY_PARAM = TeslaSafetyFlags.LONG_CONTROL
+  TX_MSGS = [[MSG_DAS_steeringControl, 0], [MSG_APS_eacMonitor, 0], [MSG_DAS_Control, 0], [MSG_VCLEFT_switchStatus, CANBUS.vehicle]]
+
+  # idle mux 1 frame with arbitrary switch bits set, including the 2 bits above the right scroll ticks
+  TEMPLATE = bytes([0x21, 0x84, 0x10, 0xC0, 0x05, 0x00, 0x42, 0x01])
+
+  def setUp(self):
+    super().setUp()
+    # MADS screen button kept for the inherited MADS tests
+    self._safety_param_sp = (TeslaSafetyFlagsSP.HAS_VEHICLE_BUS | TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_3_FINGER |
+                             TeslaSafetyFlagsSP.AUTO_SPEED_LIMIT)
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.tesla, self.SAFETY_PARAM)
+    self.safety.init_tests()
+
+  def _ignore_frequency_check_msgs(self):
+    return [self._lkas_button_msg(False)]
+
+  def _switch_status_msg(self, dat, bus=CANBUS.vehicle):
+    return libsafety_py.make_CANPacket(MSG_VCLEFT_switchStatus, bus, bytes(dat))
+
+  def _tick_msg(self, ticks, template=None, bus=CANBUS.vehicle):
+    dat = bytearray(self.TEMPLATE if template is None else template)
+    dat[3] = (dat[3] & 0xC0) | (ticks & 0x3F)
+    return self._switch_status_msg(dat, bus)
+
+  def _rx_template(self, t_us, template=None):
+    self.safety.set_timer(t_us)
+    self.assertTrue(self._rx(self._switch_status_msg(self.TEMPLATE if template is None else template)))
+
+  def _tx_at(self, t_us, msg):
+    self.safety.set_timer(t_us)
+    return self._tx(msg)
+
+  def _set_config(self, safety_param, param_sp):
+    self._safety_param_sp = param_sp
+    self.safety.set_current_safety_param_sp(param_sp)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.tesla, safety_param)
+    self.safety.init_tests()
+
+  def test_ticks_allowed(self):
+    self.safety.set_controls_allowed(True)
+    self._rx_template(1_000_000)
+    self.assertTrue(self._tx_at(1_000_000, self._tick_msg(1)))
+    self.assertTrue(self._tx_at(1_250_000, self._tick_msg(0x3F)))
+
+  def test_blocked_without_controls_allowed(self):
+    self._rx_template(1_000_000)
+    self.safety.set_controls_allowed(False)
+    for ticks in (1, 0x3F):
+      self.assertFalse(self._tx_at(1_000_000, self._tick_msg(ticks)))
+
+  def test_blocked_without_template(self):
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx_at(1_000_000, self._tick_msg(1, template=bytes(8))))
+    self.assertFalse(self._tx_at(1_000_000, self._tick_msg(1)))
+
+  def test_blocked_when_disabled(self):
+    # (safety param, sunnypilot safety param): flag off, not longitudinal, or no VEHICLE bus
+    for safety_param, param_sp in (
+      (TeslaSafetyFlags.LONG_CONTROL, TeslaSafetyFlagsSP.HAS_VEHICLE_BUS),
+      (0, TeslaSafetyFlagsSP.HAS_VEHICLE_BUS | TeslaSafetyFlagsSP.AUTO_SPEED_LIMIT),
+      (TeslaSafetyFlags.LONG_CONTROL, TeslaSafetyFlagsSP.AUTO_SPEED_LIMIT),
+    ):
+      with self.subTest(safety_param=safety_param, param_sp=param_sp):
+        self._set_config(safety_param, param_sp)
+        self.safety.set_controls_allowed(True)
+        self.safety.set_timer(1_000_000)
+        self._rx(self._switch_status_msg(self.TEMPLATE))
+        self.assertFalse(self.safety.safety_a.state.tesla_speed_button_rx_template_valid)
+        self.assertFalse(self._tx_at(1_000_000, self._tick_msg(1)))
+
+  def test_only_single_ticks(self):
+    self.safety.set_controls_allowed(True)
+    for i, ticks in enumerate(range(0x40)):
+      t = 1_000_000 + i * 250_000
+      self._rx_template(t)
+      self.assertEqual(ticks in (1, 0x3F), self._tx_at(t, self._tick_msg(ticks)), f"{ticks=:#x}")
+
+  def test_non_tick_bits_must_match_template(self):
+    self.safety.set_controls_allowed(True)
+    t = 1_000_000
+    for byte in range(8):
+      for bit in range(8):
+        if byte == 3 and bit < 6:
+          continue  # VCLEFT_swcRightScrollTicks
+        dat = bytearray(self._tick_msg(1)[0].data)[:8]
+        dat[byte] ^= 1 << bit
+        self._rx_template(t)
+        self.assertFalse(self._tx_at(t, self._switch_status_msg(dat)), f"{byte=} {bit=}")
+    self.assertTrue(self._tx_at(t, self._tick_msg(1)))
+
+  def test_template_only_from_idle_mux_1(self):
+    self.safety.set_controls_allowed(True)
+    self._rx_template(1_000_000)
+    other = bytearray(self.TEMPLATE)
+    other[1] ^= 0xFF
+    # mux 0, mux 2, a moving right scroll wheel, and the wrong bus don't replace the template
+    for dat, bus in ((bytes([other[0] & 0xFC, *other[1:]]), CANBUS.vehicle),
+                     (bytes([(other[0] & 0xFC) | 2, *other[1:]]), CANBUS.vehicle),
+                     (bytes([*other[:3], (other[3] & 0xC0) | 1, *other[4:]]), CANBUS.vehicle),
+                     (bytes(other), 0)):
+      self._rx(self._switch_status_msg(dat, bus))
+    self.assertFalse(self._tx_at(1_000_000, self._tick_msg(1, template=other)))
+    self.assertTrue(self._tx_at(1_000_000, self._tick_msg(1)))
+
+    # the latest idle mux 1 frame replaces it
+    self._rx_template(1_250_000, template=other)
+    self.assertFalse(self._tx_at(1_250_000, self._tick_msg(1)))
+    self.assertTrue(self._tx_at(1_250_000, self._tick_msg(1, template=other)))
+
+  def test_stale_template(self):
+    self.safety.set_controls_allowed(True)
+    self._rx_template(1_000_000)
+    self.assertFalse(self._tx_at(1_000_000 + 1_500_001, self._tick_msg(1)))
+    self.assertTrue(self._tx_at(1_000_000 + 1_500_000, self._tick_msg(1)))
+
+  def test_tx_interval(self):
+    self.safety.set_controls_allowed(True)
+    self._rx_template(1_000_000)
+    self.assertTrue(self._tx_at(1_000_000, self._tick_msg(1)))
+    self.assertFalse(self._tx_at(1_249_999, self._tick_msg(1)))
+    self.assertFalse(self._tx_at(1_249_999, self._tick_msg(0x3F)))
+    # blocked ticks don't restart the interval
+    self.assertTrue(self._tx_at(1_250_000, self._tick_msg(1)))
+
+  def test_wrong_bus_blocked(self):
+    self.safety.set_controls_allowed(True)
+    self._rx_template(1_000_000)
+    for bus in (0, 2):
+      self.assertFalse(self._tx_at(1_000_000, self._tick_msg(1, bus=bus)))
+
+  def test_missing_switch_status_never_disengages(self):
+    # Startup with no 0x3C2 ever seen: controls stay allowed as long as required RX is healthy, while 0x3C2 TX stays blocked
+    self.safety.set_timer(10_000_000)
+    self.safety.set_rx_checks_received(-1, 0)
+    self.safety.set_controls_allowed(True)
+    self.safety.safety_tick()
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx_at(10_000_000, self._tick_msg(1)))
+
+    # After receiving 0x3C2, a gap > 5 s must not disengage controls; only 0x3C2 TX is blocked by stale template
+    self._rx_template(10_000_000)
+    self.assertTrue(self._tx_at(10_000_000, self._tick_msg(1)))
+    self.safety.set_timer(20_000_000)
+    self.safety.set_rx_checks_received(-1, 0)
+    self.safety.safety_tick()
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx_at(20_000_000, self._tick_msg(1)))
+
 if __name__ == "__main__":
   unittest.main()

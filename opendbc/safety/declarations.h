@@ -234,6 +234,7 @@ typedef bool (*fwd_hook)(int bus_num, int addr);      // returns true if the mes
 typedef struct {
   safety_hook_init init;
   rx_hook rx;
+  rx_hook rx_observer;
   tx_hook tx;
   fwd_hook fwd;
   get_checksum_t get_checksum;
@@ -351,6 +352,13 @@ typedef struct {
   bool tesla_summon;
   bool tesla_summon_prev;
 
+  // sunnypilot: Tesla auto speed limit, latest idle right scroll wheel frame (VCLEFT_switchStatus mux 1) and TX rate limit
+  bool tesla_speed_button_rx_template_valid;
+  uint8_t tesla_speed_button_rx_template[8];
+  uint32_t tesla_speed_button_rx_timestamp;
+  bool tesla_speed_button_last_tx_valid;
+  uint32_t tesla_speed_button_last_tx_timestamp;
+
   bool volkswagen_set_button_prev;
   bool volkswagen_resume_button_prev;
   bool volkswagen_brake_pedal_switch;
@@ -432,6 +440,8 @@ typedef struct {
 
   bool tesla_fsd_14;
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
+  bool tesla_has_vehicle_bus;
+  bool tesla_auto_speed_limit;
 } SafetySetup;
 
 typedef struct {
