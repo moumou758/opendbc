@@ -18,6 +18,9 @@
 
 #define TESLA_STEERING_DISENGAGE_TORQUE 500 // cNm
 
+#define TESLA_SPEED_BUTTON_TEMPLATE_TIMEOUT_US 1500000U  // max age of the idle frame an injected tick is built from
+#define TESLA_SPEED_BUTTON_TX_INTERVAL_US 250000U        // min interval between injected ticks
+
 static uint8_t tesla_get_counter(const CANPacket_t *msg) {
   // default: 0x257, 0x145, 0x286, 0x311
   // Signal: DI_speedCounter, ESP_statusCounter, DI_locStatusCounter, UI_warningCounter
@@ -195,6 +198,20 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
   }
 }
 
+// sunnypilot: optional RX observer outside rx_checks so missing or sparse 0x3C2 traffic never disengages controls
+static void tesla_rx_observer(const CANPacket_t *msg) {
+  if (safety_setup.tesla_auto_speed_limit && msg_matches(msg, 0x3C2U, 1U, 8U)) {
+    if (((msg->data[0] & 0x03U) == 1U) && ((msg->data[3] & 0x3FU) == 0U)) {
+      for (int i = 0; i < 8; i++) {
+        safety.tesla_speed_button_rx_template[i] = msg->data[i];
+      }
+      // safety_ts, not the timer: both safety copies must store the same timestamp
+      safety.tesla_speed_button_rx_timestamp = safety_ts;
+      safety.tesla_speed_button_rx_template_valid = true;
+    }
+  }
+}
+
 static bool tesla_tx_hook(const CANPacket_t *msg) {
   const AngleSteeringLimits TESLA_STEERING_LIMITS = {
     .max_angle = 3600,  // 360 deg, EPAS faults above this
@@ -288,6 +305,35 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // sunnypilot: VCLEFT_switchStatus, one right scroll wheel tick for the auto speed limit
+  if (msg->addr == 0x3C2U) {
+    const uint8_t right_scroll_ticks = msg->data[3] & 0x3FU;  // VCLEFT_swcRightScrollTicks
+    const bool valid_tick = (right_scroll_ticks == 1U) || (right_scroll_ticks == 0x3FU);  // +1 or -1
+
+    // everything but the tick matches the latest idle frame from the car
+    bool matches_template = (msg->data[3] & 0xC0U) == (safety.tesla_speed_button_rx_template[3] & 0xC0U);
+    for (int i = 0; i < 8; i++) {
+      if ((i != 3) && (msg->data[i] != safety.tesla_speed_button_rx_template[i])) {
+        matches_template = false;
+      }
+    }
+
+    const bool template_fresh = safety.tesla_speed_button_rx_template_valid &&
+                                (safety_get_ts_elapsed(safety_ts, safety.tesla_speed_button_rx_timestamp) <= TESLA_SPEED_BUTTON_TEMPLATE_TIMEOUT_US);
+    const bool rate_allowed = !safety.tesla_speed_button_last_tx_valid ||
+                              (safety_get_ts_elapsed(safety_ts, safety.tesla_speed_button_last_tx_timestamp) >= TESLA_SPEED_BUTTON_TX_INTERVAL_US);
+    const bool enabled = safety_setup.tesla_has_vehicle_bus && safety_setup.tesla_auto_speed_limit &&
+                         safety_setup.tesla_longitudinal && safety.controls_allowed;
+
+    if ((msg->bus != 1U) || (GET_LEN(msg) != 8U) || !valid_tick || !matches_template || !template_fresh || !rate_allowed || !enabled) {
+      violation = true;
+    } else if (!violation) {
+      safety.tesla_speed_button_last_tx_valid = true;
+      safety.tesla_speed_button_last_tx_timestamp = safety_ts;
+    } else {
+    }
+  }
+
   if (violation) {
     tx = false;
   }
@@ -333,6 +379,14 @@ static safety_config tesla_init(uint16_t param) {
     {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},  // APS_eacMonitor
   };
 
+  // sunnypilot: TESLA_M3_Y_LONG_TX_MSGS plus the right scroll wheel ticks of the auto speed limit
+  static const CanMsg TESLA_M3_Y_LONG_AUTO_SPEED_LIMIT_TX_MSGS[] = {
+    {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},   // DAS_steeringControl
+    {0x2b9, 0, 8, .check_relay = true, .disable_static_blocking = true},   // DAS_control
+    {0x27D, 0, 3, .check_relay = true, .disable_static_blocking = true},   // APS_eacMonitor
+    {0x3C2, 1, 8, .check_relay = false, .disable_static_blocking = true},  // VCLEFT_switchStatus
+  };
+
   const uint16_t TESLA_FLAG_FSD_14 = 2;
   safety_setup.tesla_fsd_14 = GET_FLAG(param, TESLA_FLAG_FSD_14);
 
@@ -346,8 +400,18 @@ static safety_config tesla_init(uint16_t param) {
   const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_3_FINGER = 2;
   const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_4_FINGER = 4;
   const uint16_t TESLA_PARAM_SP_MADS_SCREEN_BUTTON_5_FINGER = 8;
+  const uint16_t TESLA_PARAM_SP_AUTO_SPEED_LIMIT = 16;
 
-  bool tesla_has_vehicle_bus = GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_VEHICLE_BUS);
+  safety_setup.tesla_has_vehicle_bus = GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_VEHICLE_BUS);
+  safety_setup.tesla_auto_speed_limit = safety_setup.tesla_longitudinal && safety_setup.tesla_has_vehicle_bus &&
+                                        GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_AUTO_SPEED_LIMIT);
+  safety.tesla_speed_button_rx_template_valid = false;
+  safety.tesla_speed_button_rx_timestamp = 0U;
+  safety.tesla_speed_button_last_tx_valid = false;
+  safety.tesla_speed_button_last_tx_timestamp = 0U;
+  for (int i = 0; i < 8; i++) {
+    safety.tesla_speed_button_rx_template[i] = 0U;
+  }
 
   if (GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_MADS_SCREEN_BUTTON_3_FINGER)) {
     safety_setup.tesla_mads_screen_button_fingers = 3U;
@@ -372,13 +436,15 @@ static safety_config tesla_init(uint16_t param) {
   };
 
   safety_config ret;
-  if (safety_setup.tesla_longitudinal) {
+  if (safety_setup.tesla_longitudinal && safety_setup.tesla_auto_speed_limit) {
+    SET_TX_MSGS(TESLA_M3_Y_LONG_AUTO_SPEED_LIMIT_TX_MSGS, ret);
+  } else if (safety_setup.tesla_longitudinal) {
     SET_TX_MSGS(TESLA_M3_Y_LONG_TX_MSGS, ret);
   } else {
     SET_TX_MSGS(TESLA_M3_Y_TX_MSGS, ret);
   }
 
-  if (tesla_has_vehicle_bus) {
+  if (safety_setup.tesla_has_vehicle_bus) {
     SET_RX_CHECKS(tesla_model3_y_vehicle_bus_rx_checks, ret);
   } else {
     SET_RX_CHECKS(tesla_model3_y_rx_checks, ret);
@@ -389,6 +455,7 @@ static safety_config tesla_init(uint16_t param) {
 static const safety_hooks tesla_hooks = {
   .init = tesla_init,
   .rx = tesla_rx_hook,
+  .rx_observer = tesla_rx_observer,
   .tx = tesla_tx_hook,
   .fwd = tesla_fwd_hook,
   .get_counter = tesla_get_counter,

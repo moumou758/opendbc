@@ -192,6 +192,9 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
   if (valid && whitelisted) {
     safety_setup.current_hooks->rx(msg);
   }
+  if (safety_setup.current_hooks->rx_observer != NULL) {
+    safety_setup.current_hooks->rx_observer(msg);
+  }
 
   // Handles gas, brake, and regen paddle
   generic_rx_checks();
