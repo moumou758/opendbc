@@ -13,6 +13,7 @@ class TeslaFlagsSP(IntFlag):
   MADS_SCREEN_BUTTON_3_FINGER = 4
   MADS_SCREEN_BUTTON_4_FINGER = 8
   MADS_SCREEN_BUTTON_5_FINGER = 16
+  AUTO_SPEED_LIMIT = 32  # Sync the cruise set speed to the speed limit with right scroll wheel 0x3C2 ticks
 
 
 class MadsScreenButtonType:
@@ -27,3 +28,4 @@ class TeslaSafetyFlagsSP:
   MADS_SCREEN_BUTTON_3_FINGER = 2
   MADS_SCREEN_BUTTON_4_FINGER = 4
   MADS_SCREEN_BUTTON_5_FINGER = 8
+  AUTO_SPEED_LIMIT = 16
