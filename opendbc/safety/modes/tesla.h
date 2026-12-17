@@ -308,7 +308,8 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
   // sunnypilot: VCLEFT_switchStatus, one right scroll wheel tick for the auto speed limit
   if (msg->addr == 0x3C2U) {
     const uint8_t right_scroll_ticks = msg->data[3] & 0x3FU;  // VCLEFT_swcRightScrollTicks
-    const bool valid_tick = (right_scroll_ticks == 1U) || (right_scroll_ticks == 0x3FU);  // +1 or -1
+    const bool valid_tick = (right_scroll_ticks == 1U) || (right_scroll_ticks == 0x3FU) ||
+                (right_scroll_ticks == 5U) || (right_scroll_ticks == 0x3BU);  // +/-1 or +/-5
 
     // everything but the tick matches the latest idle frame from the car
     bool matches_template = (msg->data[3] & 0xC0U) == (safety.tesla_speed_button_rx_template[3] & 0xC0U);
