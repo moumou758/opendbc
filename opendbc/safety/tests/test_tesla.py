@@ -664,10 +664,8 @@ class TestTeslaAutoSpeedLimitSafety(TestTeslaVehicleBusSafety, TestTeslaLongitud
   def test_ticks_allowed(self):
     self.safety.set_controls_allowed(True)
     self._rx_template(1_000_000)
-    self.assertTrue(self._tx_at(1_000_000, self._tick_msg(1)))
-    self.assertTrue(self._tx_at(1_250_000, self._tick_msg(0x3F)))
-    self.assertTrue(self._tx_at(1_500_000, self._tick_msg(5)))
-    self.assertTrue(self._tx_at(1_750_000, self._tick_msg(0x3B)))
+    for i, ticks in enumerate((*range(1, 6), *range(0x3B, 0x40))):
+      self.assertTrue(self._tx_at(1_000_000 + i * 250_000, self._tick_msg(ticks)))
 
   def test_blocked_without_controls_allowed(self):
     self._rx_template(1_000_000)
@@ -700,7 +698,8 @@ class TestTeslaAutoSpeedLimitSafety(TestTeslaVehicleBusSafety, TestTeslaLongitud
     for i, ticks in enumerate(range(0x40)):
       t = 1_000_000 + i * 250_000
       self._rx_template(t)
-      self.assertEqual(ticks in (1, 0x3F, 5, 0x3B), self._tx_at(t, self._tick_msg(ticks)), f"{ticks=:#x}")
+      valid_tick = 1 <= ticks <= 5 or 0x3B <= ticks <= 0x3F
+      self.assertEqual(valid_tick, self._tx_at(t, self._tick_msg(ticks)), f"{ticks=:#x}")
 
   def test_non_tick_bits_must_match_template(self):
     self.safety.set_controls_allowed(True)
